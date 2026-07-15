@@ -1140,7 +1140,8 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
   if (window.location.search.indexOf('paid=1') !== -1){
     cartStatusEl.className = 'cart-note';
     cartStatusEl.textContent = 'Thank you! Your payment was received — check your email for your order confirmation.';
-    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    cart = [];
+    saveCart(cart);
   }
 
   // Auto-open cart when redirected here from a reorder

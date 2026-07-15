@@ -26,24 +26,32 @@ export async function onRequestPost({ request, env }) {
     if (!body[field]) return json({ error: `Missing required field: ${field}` }, 400);
   }
 
-  // Collapse to id -> qty, ignoring any client-supplied price/name.
+  // Collapse to id -> qty, ignoring any client-supplied price/name. Product
+  // ids must be UUIDs — this both rejects garbage and keeps the id safe to
+  // interpolate into the PostgREST `in.(...)` filter below.
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const qtyById = new Map();
   for (const item of items) {
     const id = item && item.id;
     const qty = Math.floor(Number(item && item.qty));
-    if (!id || !Number.isFinite(qty) || qty < 1) {
+    if (typeof id !== "string" || !UUID_RE.test(id) || !Number.isFinite(qty) || qty < 1) {
       return json({ error: "Invalid cart contents." }, 400);
     }
     qtyById.set(id, (qtyById.get(id) || 0) + qty);
   }
 
-  // Authoritative prices from the database.
+  // Authoritative prices + shipping rate from the database, fetched in parallel.
   const ids = [...qtyById.keys()];
   const inList = ids.map((id) => `"${id}"`).join(",");
-  const prodRes = await fetch(
-    `${env.SUPABASE_URL}/rest/v1/products?id=in.(${inList})&select=id,name,price`,
-    { headers: supabaseHeaders(env) }
-  );
+  const [prodRes, shipRes] = await Promise.all([
+    fetch(`${env.SUPABASE_URL}/rest/v1/products?id=in.(${inList})&select=id,name,price`, {
+      headers: supabaseHeaders(env),
+    }),
+    fetch(`${env.SUPABASE_URL}/rest/v1/site_settings?key=eq.shipping_rate&select=number_value`, {
+      headers: supabaseHeaders(env),
+    }),
+  ]);
+
   const products = await prodRes.json();
   if (!prodRes.ok || !Array.isArray(products)) {
     return json({ error: "Could not verify product pricing." }, 502);
@@ -63,11 +71,6 @@ export async function onRequestPost({ request, env }) {
     lineItems.push({ id, name: product.name, price, qty });
   }
 
-  // Server-side shipping rate.
-  const shipRes = await fetch(
-    `${env.SUPABASE_URL}/rest/v1/site_settings?key=eq.shipping_rate&select=number_value`,
-    { headers: supabaseHeaders(env) }
-  );
   const shipRows = shipRes.ok ? await shipRes.json() : [];
   const shipping = Number((shipRows[0] && shipRows[0].number_value) || 0);
 

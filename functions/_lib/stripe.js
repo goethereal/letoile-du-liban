@@ -83,8 +83,9 @@ export async function verifyStripeSignature(rawBody, sigHeader, secret, toleranc
   const expected = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
   // Timestamp tolerance (uses request-time Date; fine for replay protection).
+  const ts = Number(timestamp);
   const now = Math.floor(Date.now() / 1000);
-  if (Math.abs(now - Number(timestamp)) > toleranceSec) return false;
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > toleranceSec) return false;
 
   // Constant-time compare against any provided v1 signature.
   return signatures.some((sig) => timingSafeEqual(sig, expected));
