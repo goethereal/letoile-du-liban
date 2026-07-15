@@ -424,7 +424,10 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
       <label class="checkout-save-row" id="checkout-save-row" style="display:none;">
         <input type="checkbox" id="co-save-address" checked> Save this address to my profile
       </label>
-      <button class="btn btn-gold" id="cart-place-order" style="width:100%;">Place Order</button>
+      <div id="payment-element" style="display:none;margin:1rem 0;"></div>
+      <div id="payment-message" class="cart-note error" style="display:none;"></div>
+      <button class="btn btn-gold" id="cart-place-order" style="width:100%;">Continue to Payment</button>
+      <button class="btn btn-gold" id="cart-pay-btn" style="width:100%;display:none;">Pay</button>
       <button class="btn btn-outline" id="cart-back-to-cart" style="width:100%;margin-top:.5rem;">Back to Cart</button>
     </div>
 
@@ -435,6 +438,7 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
 
 <script src="/config.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://js.stripe.com/v3/"></script>
 <script>
 (function(){
   var cfg = window.ETHEREAL_SUPABASE || {};
@@ -971,6 +975,47 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
     });
   }
 
+  // --- Stripe payment (embedded Payment Element) ---------------------------
+  var payBtn = document.getElementById('cart-pay-btn');
+  var paymentElContainer = document.getElementById('payment-element');
+  var paymentMessage = document.getElementById('payment-message');
+  var stripe = null;
+  var stripeElements = null;
+  var currentOrderId = null;
+
+  function showPayError(msg){
+    paymentMessage.style.display = 'block';
+    paymentMessage.textContent = msg;
+  }
+
+  function resetCheckoutButtons(){
+    paymentElContainer.style.display = 'none';
+    paymentElContainer.innerHTML = '';
+    paymentMessage.style.display = 'none';
+    payBtn.style.display = 'none';
+    payBtn.disabled = false;
+    placeOrderBtn.style.display = 'block';
+    placeOrderBtn.disabled = false;
+    stripe = null;
+    stripeElements = null;
+  }
+
+  function finishOrder(){
+    cart = [];
+    saveCart(cart);
+    renderCart();
+    checkoutOpen = false;
+    checkoutPanel.style.display = 'none';
+    cartCheckoutBtn.style.display = 'none';
+    resetCheckoutButtons();
+    cartStatusEl.className = 'cart-note';
+    cartStatusEl.textContent = 'Thank you! Your payment was received. Order #' +
+      (currentOrderId ? currentOrderId.slice(0, 8).toUpperCase() : '—') +
+      ' is confirmed — check your email for details.';
+  }
+
+  // Step 1: validate the form, create the PaymentIntent server-side (which
+  // recomputes the real total), then mount the Payment Element.
   placeOrderBtn.addEventListener('click', async function(){
     var name = document.getElementById('co-name').value.trim();
     var email = document.getElementById('co-email').value.trim();
@@ -988,15 +1033,20 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
       return;
     }
 
-    var subtotal = cart.reduce(function(sum, item){ return sum + Number(item.price || 0) * item.qty; }, 0);
-    var shippingRate = Number(window.ETHEREAL_SHIPPING_RATE || 0);
+    var stripeCfg = window.ETHEREAL_STRIPE || {};
+    if (!window.Stripe || !stripeCfg.publishableKey){
+      cartStatusEl.className = 'cart-note error';
+      cartStatusEl.textContent = 'Online payment is not available right now. Please try again later.';
+      return;
+    }
+
     var shippingAddress = {
       line1: address1, line2: address2, city: city, state: state, postal_code: postal, country: country
     };
 
     placeOrderBtn.disabled = true;
     cartStatusEl.className = 'cart-note';
-    cartStatusEl.textContent = 'Placing your order…';
+    cartStatusEl.textContent = 'Preparing secure payment…';
 
     try {
       var client = window.__supabaseClient;
@@ -1006,27 +1056,22 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
         session = sessionRes.data && sessionRes.data.session;
       }
 
-      var orderPayload = {
-        user_id: session ? session.user.id : null,
-        customer_name: name,
-        customer_email: email,
-        customer_phone: phone,
-        shipping_address: shippingAddress,
-        items: cart,
-        subtotal: subtotal,
-        shipping: shippingRate,
-        total: subtotal + shippingRate
-      };
-
-      var res = await fetch('/api/orders', {
+      var res = await fetch('/api/create-payment-intent', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(orderPayload)
+        body: JSON.stringify({
+          user_id: session ? session.user.id : null,
+          customer_name: name,
+          customer_email: email,
+          customer_phone: phone,
+          shipping_address: shippingAddress,
+          items: cart.map(function(i){ return { id: i.id, qty: i.qty }; })
+        })
       });
       var data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to place order.');
+      if (!res.ok) throw new Error(data.error || 'Unable to start payment.');
 
-      var orderId = data.id || '';
+      currentOrderId = data.orderId;
 
       if (session && client && document.getElementById('co-save-address').checked){
         await client.from('profiles').upsert({
@@ -1044,21 +1089,59 @@ footer{background:var(--gold);border-top:1px solid var(--gold);padding:2.5rem 0;
         });
       }
 
-      cart = [];
-      saveCart(cart);
-      renderCart();
-      checkoutOpen = false;
-      checkoutPanel.style.display = 'none';
-      cartCheckoutBtn.style.display = 'none';
+      stripe = Stripe(stripeCfg.publishableKey);
+      stripeElements = stripe.elements({
+        clientSecret: data.clientSecret,
+        appearance: { theme: 'stripe', variables: { colorPrimary: '#b8860b' } }
+      });
+      stripeElements.create('payment').mount('#payment-element');
+      paymentElContainer.style.display = 'block';
+      paymentMessage.style.display = 'none';
+
+      placeOrderBtn.style.display = 'none';
+      payBtn.style.display = 'block';
+      payBtn.textContent = 'Pay $' + Number(data.total).toFixed(2);
       cartStatusEl.className = 'cart-note';
-      cartStatusEl.textContent = 'Thank you! Your order #' + (orderId ? orderId.slice(0, 8).toUpperCase() : '—') + ' has been placed. Check your email for confirmation.';
+      cartStatusEl.textContent = 'Enter your card details to complete your order.';
     } catch (err){
       cartStatusEl.className = 'cart-note error';
-      cartStatusEl.textContent = err.message || 'Unable to place your order. Please try again.';
-    } finally {
+      cartStatusEl.textContent = err.message || 'Unable to start payment. Please try again.';
       placeOrderBtn.disabled = false;
     }
   });
+
+  // Step 2: confirm the payment. The order is finalized server-side by the
+  // Stripe webhook, not here.
+  payBtn.addEventListener('click', async function(){
+    if (!stripe || !stripeElements) return;
+    payBtn.disabled = true;
+    paymentMessage.style.display = 'none';
+    cartStatusEl.className = 'cart-note';
+    cartStatusEl.textContent = 'Processing payment…';
+
+    var result = await stripe.confirmPayment({
+      elements: stripeElements,
+      confirmParams: { return_url: window.location.origin + window.location.pathname + '?paid=1' },
+      redirect: 'if_required'
+    });
+
+    if (result.error){
+      showPayError(result.error.message || 'Payment could not be completed. Please check your card details.');
+      cartStatusEl.textContent = '';
+      payBtn.disabled = false;
+      return;
+    }
+
+    finishOrder();
+  });
+
+  // If a redirect-based payment method sent the customer away and back,
+  // show the confirmation on return (webhook still finalizes the order).
+  if (window.location.search.indexOf('paid=1') !== -1){
+    cartStatusEl.className = 'cart-note';
+    cartStatusEl.textContent = 'Thank you! Your payment was received — check your email for your order confirmation.';
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+  }
 
   // Auto-open cart when redirected here from a reorder
   if (window.location.search.indexOf('cart=open') !== -1){
